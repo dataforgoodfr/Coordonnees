@@ -19,7 +19,7 @@ import {
   LayerControl,
   type LayerControlConstructorProps,
 } from "../layers/controls";
-import type { SetLayerPopupParams } from "../layers/popup";
+import type { SetLayerPopupParams } from "../popup";
 import type { LayerMetadata } from "../types";
 
 export type StyleMetaData = {

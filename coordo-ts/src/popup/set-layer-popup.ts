@@ -5,6 +5,7 @@
 
 import type {
   GeoJSONSource,
+  MapGeoJSONFeature,
   MapLayerEventType,
   MapLayerMouseEvent,
   MapLayerTouchEvent,
@@ -14,34 +15,8 @@ import type {
 import { Popup } from "maplibre-gl";
 
 import type { LayerMetadata } from "../types";
-
-/**
- * Handle on an open popup, passed as the last argument of `renderCallback`.
- *
- * Lets the content follow the data of its feature, and clean up after itself
- * however the popup is closed (map click, close button, `close()`).
- */
-export type PopupContext<T> = {
-  /**
-   * Called each time `setLayerFilters` replaces the data of the popup's source,
-   * with the new properties of the feature the popup was opened on, or `null`
-   * when no feature matches its `featureKey` anymore.
-   *
-   * Never called when `setLayerPopup` was given no `featureKey`.
-   *
-   * @returns A function removing the listener.
-   */
-  onPropertiesChange: (listener: (properties: T | null) => void) => () => void;
-  /**
-   * Called once when the popup closes, however it is closed: the place to
-   * unmount the content (e.g. a React root).
-   *
-   * @returns A function removing the listener.
-   */
-  onClose: (listener: () => void) => () => void;
-  /** Close the popup, e.g. from a custom close button. */
-  close: () => void;
-};
+import { createPopupContext } from "./popup-context";
+import type { PopupContext, PopupRemovers, TrackedPopups } from "./types";
 
 export type SetLayerPopupParams<T> = {
   layerId: string;
@@ -66,132 +41,19 @@ export type SetLayerPopupParams<T> = {
   featureKey?: string[];
 };
 
-type FeatureProperties = Record<string, unknown>;
+export type SetLayerPopup = <T extends Record<string, unknown>>(
+  params: SetLayerPopupParams<T>,
+) => void;
 
-/** An open popup that asked to follow the data of its feature. */
-type TrackedPopup = {
-  featureKey: string[];
-  keyValues: unknown[];
-  listeners: Set<(properties: FeatureProperties | null) => void>;
-};
-
-const getFeatures = (data: GeoJSON.GeoJSON): GeoJSON.Feature[] => {
-  if (data.type === "FeatureCollection") {
-    return data.features;
-  }
-  return data.type === "Feature" ? [data] : [];
-};
-
-export function makeSetLayerPopup({ map }: { map: MapLibreMap }) {
-  /**
-   * When setLayerPopup is called for a layer that has already
-   * a click listener, we need to remove it before setting the new one
-   */
-  const popupRemovers: { [layerId: string]: () => void } = {};
-
-  /** Open popups with a `featureKey`, by source id, until they are closed. */
-  const trackedPopups = new Map<string, Set<TrackedPopup>>();
-
-  /**
-   * Push the new data of a source to its open popups. Called once the data
-   * fetched by `setLayerFilters` is on the map.
-   */
-  function notifyDataReplaced({
-    sourceId,
-    data,
-  }: {
-    sourceId: string;
-    data: GeoJSON.GeoJSON;
-  }) {
-    const popups = trackedPopups.get(sourceId);
-    if (!popups || popups.size === 0) {
-      return;
-    }
-
-    const features = getFeatures(data);
-    for (const tracked of popups) {
-      // Strict equality: both loads come from the same backend columns, so a
-      // value keeps its type from one load to the next.
-      const match = features.find((feature) =>
-        tracked.featureKey.every(
-          (property, index) =>
-            feature.properties?.[property] === tracked.keyValues[index],
-        ),
-      );
-      const properties = (match?.properties as FeatureProperties) ?? null;
-      // Copied: a listener may unsubscribe while we iterate.
-      for (const listener of [...tracked.listeners]) {
-        listener(properties);
-      }
-    }
-  }
-
-  /**
-   * Build the context of a popup and start tracking it when it has a key.
-   * Everything is released on the popup `close` event.
-   */
-  function createPopupContext<T>({
-    popup,
-    sourceId,
-    featureKey,
-    properties,
-  }: {
-    popup: Popup;
-    sourceId: string;
-    featureKey: string[] | undefined;
-    properties: FeatureProperties;
-  }): PopupContext<T> {
-    const closeListeners = new Set<() => void>();
-    const tracked: TrackedPopup | undefined = featureKey
-      ? {
-          featureKey,
-          keyValues: featureKey.map((property) => properties[property]),
-          listeners: new Set(),
-        }
-      : undefined;
-
-    if (tracked) {
-      let popups = trackedPopups.get(sourceId);
-      if (!popups) {
-        popups = new Set();
-        trackedPopups.set(sourceId, popups);
-      }
-      popups.add(tracked);
-    }
-
-    popup.once("close", () => {
-      if (tracked) {
-        trackedPopups.get(sourceId)?.delete(tracked);
-        tracked.listeners.clear();
-      }
-      for (const listener of [...closeListeners]) {
-        listener();
-      }
-      closeListeners.clear();
-    });
-
-    return {
-      close: () => {
-        popup.remove();
-      },
-      onClose: (listener) => {
-        closeListeners.add(listener);
-        return () => {
-          closeListeners.delete(listener);
-        };
-      },
-      onPropertiesChange: (listener) => {
-        const untyped = listener as (
-          properties: FeatureProperties | null,
-        ) => void;
-        tracked?.listeners.add(untyped);
-        return () => {
-          tracked?.listeners.delete(untyped);
-        };
-      },
-    };
-  }
-
+export const makeSetLayerPopup = ({
+  map,
+  popupRemovers,
+  trackedPopups,
+}: {
+  map: MapLibreMap;
+  popupRemovers: PopupRemovers;
+  trackedPopups: TrackedPopups;
+}) => {
   /**
    * Sets up a popup for a specific map layer, triggered by user interaction.
    * The popup content is generated by a callback function, which can return either
@@ -306,6 +168,7 @@ export function makeSetLayerPopup({ map }: { map: MapLibreMap }) {
           popup,
           properties,
           sourceId,
+          trackedPopups,
         });
         const content = renderCallback(properties as T, layerMetadata, context);
         if (typeof content === "string") {
@@ -343,39 +206,7 @@ export function makeSetLayerPopup({ map }: { map: MapLibreMap }) {
       map.on("click", layerId, (e) => {
         const geometry = e?.features?.[0]?.geometry;
         if (geometry && "coordinates" in geometry) {
-          let posX: number | undefined;
-          let posY: number | undefined;
-
-          if (geometry.type === "Point") {
-            /** Points coordinates: [-90.3295,-0.6344474832838974]
-             * => fly to this position */
-            const [coordo1, coordo2] = geometry.coordinates;
-            posX = coordo1;
-            posY = coordo2;
-          }
-
-          if (geometry.type === "Polygon") {
-            /** Polygon coordinates: [[[XXX,YYY], [XXX,YYY], [XXX,YYY], ...]]
-             * => fly to the centroid, e.g. [mean of XXXs, mean of YYYs] */
-            const polygonPoints = geometry.coordinates.flat();
-            const nbOfPoints = polygonPoints.length;
-            const { sumX, sumY } = polygonPoints.reduce<{
-              sumX: number;
-              sumY: number;
-            }>(
-              (acc, point) => {
-                const [pointX, pointY] = point;
-                return {
-                  sumX: acc.sumX + (pointX ?? 0),
-                  sumY: acc.sumY + (pointY ?? 0),
-                };
-              },
-              { sumX: 0, sumY: 0 },
-            );
-
-            posX = sumX / nbOfPoints;
-            posY = sumY / nbOfPoints;
-          }
+          const { posX, posY } = determinePosition({ geometry });
 
           if (posX != null && posY != null) {
             map.flyTo({
@@ -404,5 +235,53 @@ export function makeSetLayerPopup({ map }: { map: MapLibreMap }) {
     popupRemovers[layerId] = removeListeners;
   }
 
-  return { notifyDataReplaced, setLayerPopup };
+  return setLayerPopup;
+};
+
+function determinePosition({
+  geometry,
+}: {
+  geometry: MapGeoJSONFeature["geometry"];
+}): {
+  posX: number | undefined;
+  posY: number | undefined;
+} {
+  let posX: number | undefined;
+  let posY: number | undefined;
+
+  if (geometry.type === "Point") {
+    /** Points coordinates: [-90.3295,-0.6344474832838974]
+     * => fly to this position */
+    const [coordo1, coordo2] = geometry.coordinates;
+    posX = coordo1;
+    posY = coordo2;
+  }
+
+  if (geometry.type === "Polygon") {
+    /** Polygon coordinates: [[[XXX,YYY], [XXX,YYY], [XXX,YYY], ...]]
+     * => fly to the centroid, e.g. [mean of XXXs, mean of YYYs] */
+    const polygonPoints = geometry.coordinates.flat();
+    const nbOfPoints = polygonPoints.length;
+    const { sumX, sumY } = polygonPoints.reduce<{
+      sumX: number;
+      sumY: number;
+    }>(
+      (acc, point) => {
+        const [pointX, pointY] = point;
+        return {
+          sumX: acc.sumX + (pointX ?? 0),
+          sumY: acc.sumY + (pointY ?? 0),
+        };
+      },
+      { sumX: 0, sumY: 0 },
+    );
+
+    posX = sumX / nbOfPoints;
+    posY = sumY / nbOfPoints;
+  }
+
+  return {
+    posX,
+    posY,
+  };
 }
