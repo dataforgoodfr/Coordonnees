@@ -16,8 +16,8 @@ import { EVENTS } from "../events";
 import type { LayerControlConstructorProps } from "../layers/controls";
 import type { LayerSchemas } from "../layers/cql";
 import { makeLayerFilters } from "../layers/filters";
-import { makeSetLayerPopup } from "../layers/popup";
 import { makeSetLayerSymbol } from "../layers/symbol";
+import { makeLayerPopupFns } from "../popup";
 import { addStyleDataListener } from "./style-data";
 
 setWorkerUrl(maplibreWorkerUrl);
@@ -91,7 +91,7 @@ export function createMap<TLayers extends LayerSchemas = LayerSchemas>(
 
   const addSprite = map.addSprite;
 
-  const { notifyDataReplaced, setLayerPopup } = makeSetLayerPopup({ map });
+  const { notifyDataReplaced, setLayerPopup } = makeLayerPopupFns({ map });
 
   const { clearLayerFilters, setLayerFilters } = makeLayerFilters<TLayers>({
     baseUrl,
